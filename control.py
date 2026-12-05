@@ -486,7 +486,39 @@ class ControlRenderFinish:
         return out
 
 
+class ControlTailLock:
+    """Writes the previous step's last frames into the start of the H3 latent and masks them (0 = keep), so the sampler holds
+    them at every step and only generates what follows. Uses core per-row masking (ComfyUI PR 15375)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"latent": ("LATENT",), "vae": ("VAE",), "anchor": ("IMAGE",),
+                             "ready": ("BOOLEAN", {"forceInput": True})}}
+
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "run"
+    CATEGORY = "SwapChain/Control"
+
+    def run(self, latent, vae, anchor, ready):
+        if not ready:
+            return (latent,)
+        import torch
+        from comfy.nested_tensor import NestedTensor
+        video, audio = latent["samples"].unbind()
+        tail = vae.encode(anchor[:TAIL, :, :, :3]).to(video.device, video.dtype)
+        rows = tail.shape[2]
+        if tail.shape[-2:] != video.shape[-2:] or rows >= video.shape[2]:
+            raise RuntimeError(f"tail latent {tuple(tail.shape)} does not fit the render latent {tuple(video.shape)}")
+        video = video.clone()
+        video[:, :, :rows] = tail
+        video_mask = torch.ones_like(video)
+        video_mask[:, :, :rows] = 0
+        return (dict(latent, samples=NestedTensor((video, audio)),
+                     noise_mask=NestedTensor((video_mask, torch.ones_like(audio)))),)
+
+
 NODE_CLASS_MAPPINGS = {
+    "ControlTailLock": ControlTailLock,
     "ControlMapLoad": ControlMapLoad,
     "ControlMapFilter": ControlMapFilter,
     "ControlMapFinish": ControlMapFinish,
@@ -494,6 +526,7 @@ NODE_CLASS_MAPPINGS = {
     "ControlRenderFinish": ControlRenderFinish,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "ControlTailLock": "Control Render - Lock Previous Tail",
     "ControlMapLoad": "Control Map - Load / Continue",
     "ControlMapFilter": "Control Map - Filter",
     "ControlMapFinish": "Control Map - Stitch and Save",

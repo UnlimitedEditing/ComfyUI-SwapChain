@@ -129,4 +129,36 @@ r2 = run("ControlRenderLoad", video=path_of(res), image1="", prompt="go", width=
          target_pixels=262144, max_seconds=600, strength=1.0, steps=6, seed=0, keep_source_audio=0, reroll=0)
 assert r2[12] is True and float(r2[11][0, 5, 5, 0]) > 0.9 and r2[2] is True
 print("fixed reference carried + reroll ok")
+
+
+# tail lock: previous frames become the first latent rows and are masked as keep, audio is generated
+class Nested:
+    def __init__(self, tensors):
+        self.tensors = list(tensors)
+
+    def unbind(self):
+        return self.tensors
+
+
+class Vae:
+    def encode(self, frames):
+        assert frames.shape[0] == 22 and frames.shape[-1] == 3
+        return torch.full((1, 24, 7, frames.shape[1] // 16, frames.shape[2] // 16), 5.0)
+
+
+nt = types.ModuleType("comfy.nested_tensor")
+nt.NestedTensor = Nested
+sys.modules["comfy"] = types.ModuleType("comfy")
+sys.modules["comfy.nested_tensor"] = nt
+latent = {"samples": Nested((torch.zeros(1, 24, 37, 24, 42), torch.zeros(1, 32, 2, 207)))}
+lock = m.NODE_CLASS_MAPPINGS["ControlTailLock"]()
+assert lock.run(latent, None, None, False)[0] is latent
+got = lock.run(latent, Vae(), torch.zeros(22, 384, 672, 3), True)[0]
+video, audio = got["samples"].unbind()
+video_mask, audio_mask = got["noise_mask"].unbind()
+assert float(video[:, :, :7].min()) == 5 and float(video[:, :, 7:].abs().max()) == 0
+assert float(video_mask[:, :, :7].max()) == 0 and float(video_mask[:, :, 7:].min()) == 1
+assert audio_mask.shape == audio.shape and float(audio_mask.min()) == 1
+assert float(latent["samples"].unbind()[0].abs().max()) == 0
+print("tail lock ok")
 print("ALL OK")
