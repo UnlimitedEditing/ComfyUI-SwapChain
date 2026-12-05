@@ -27,9 +27,10 @@ FPS = core.FPS
 SR = core.SR
 MAP_TAG = "ctlmap/1"
 RENDER_TAG = "ctlrender/1"
-TAIL = core.TAIL_FRAMES
+TAIL = 22                 # frames of the previous step pinned at the start of the next (17k+5 grid)
 MODES = ("canny", "gray")
 NEW_PROMPT_WORDS = 4      # a later step's prompt shorter than this keeps the stored one
+TRIGGER = "Styl3_transf3r, Use <Picture 1> as the exact style reference."      # Ashmotv H3 style-transfer LoRA
 
 
 def _ff(args, what, data=None):
@@ -249,6 +250,19 @@ class ControlMapFinish:
 
 # ------------------------------------------------------------------------------------------------- control render chain
 
+def wrap_prompt(prompt, has_ref, style_on):
+    """The H3 ref2va prompt around the user's words. The tags are built here because Graydient strips <...> from prompts."""
+    if "description:" in prompt or "<Picture" in prompt:
+        body = prompt
+    elif has_ref:
+        body = ("subject_definitions: <Subject 1> is the main character shown in <Picture 1>. retention_analysis: <Subject 1>: "
+                "fully_preserved - the face, hair, clothing, proportions, materials and rendering style stay exactly as in "
+                "<Picture 1>. detailed_description: [Shot 1] <Subject 1> in this scene: " + prompt)
+    else:
+        body = "integrated_multimodal_description: [Shot 1] " + prompt
+    return TRIGGER + chr(10) + body if has_ref and style_on else body
+
+
 def render_plan(cursor, total, chunk, has_prev):
     """-> (overlap, start frame, model frame count on the 17k+5 grid, new frames kept)."""
     ov = TAIL if has_prev and cursor >= TAIL else 0
@@ -270,7 +284,8 @@ def render_steps_left(cursor, total, chunk):
 
 class ControlRenderLoad:
     """Step 1: video = the control video (a finished map, or any depth / pose / sketch video), prompt = the look,
-    image1 (optional) = a styled picture used as the first frame. Later steps: video = the previous step's result.
+    image1 (optional) = the identity / style reference, kept in the chain and shown to the model on every chunk (without
+    it, a frame of step 1 becomes the reference). Later steps: video = the previous step's result.
     A prompt of 4+ words on a later step replaces the stored one; reroll shifts the stored seed."""
 
     @classmethod
@@ -289,11 +304,14 @@ class ControlRenderLoad:
             "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff}),
             "keep_source_audio": ("INT", {"default": 0, "min": 0, "max": 1}),
             "reroll": ("INT", {"default": 0, "min": 0, "max": 1000000}),
+            "style_ds": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 3.0, "step": 0.05}),
+            "style_v11": ("FLOAT", {"default": 1.5, "min": 0.0, "max": 3.0, "step": 0.05}),
         }}
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "BOOLEAN", "INT", "INT", "INT", "STRING", "FLOAT", "INT", "INT", "STRING")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "BOOLEAN", "INT", "INT", "INT", "STRING", "FLOAT", "INT", "INT", "STRING", "IMAGE",
+                    "BOOLEAN", "FLOAT", "FLOAT")
     RETURN_NAMES = ("control_frames", "anchor", "anchor_ready", "frames", "width", "height", "prompt", "strength", "steps",
-                    "seed", "ctx")
+                    "seed", "ctx", "reference", "reference_ready", "style_ds", "style_v11")
     FUNCTION = "run"
     CATEGORY = "SwapChain/Control"
 
@@ -301,7 +319,7 @@ class ControlRenderLoad:
         return await asyncio.to_thread(self._run, **kw)
 
     def _run(self, video, image1, prompt, width, height, max_chunk_frames, target_pixels, max_seconds, strength, steps,
-             seed, keep_source_audio, reroll):
+             seed, keep_source_audio, reroll, style_ds=1.0, style_v11=1.5):
         work = tempfile.mkdtemp(prefix="ctlrender_")
         src = _resolve(video, work)
         if not src:
@@ -310,7 +328,8 @@ class ControlRenderLoad:
         if st.get("tag") == RENDER_TAG:
             if st.get("done"):
                 raise RuntimeError("this render is already complete: nothing left to render")
-            ctx = dict(st, prev=src, step=st["step"] + 1, work=work)
+            ctx = dict(st, prev=src, step=st["step"] + 1, work=work,
+                       ref_png=core.extract_cover(src, os.path.join(work, "reference.png")))
             # Graydient needs some prompt text on every submit, so a filler word ("go", "next") must not replace the look
             ctx["prompt"] = prompt.strip() if len(prompt.split()) >= NEW_PROMPT_WORDS else st["prompt"]
             control, stream = src, 1
@@ -326,7 +345,14 @@ class ControlRenderLoad:
             ctx = {"tag": RENDER_TAG, "prev": "", "work": work, "control_clip": guide, "control_audio": audio or "",
                    "has_source_audio": bool(audio), "w": w, "h": h, "total_frames": count_frames(guide), "cursor": 0,
                    "step": 1, "prompt": prompt.strip(), "strength": float(strength), "steps": int(steps),
-                   "seed": int(seed), "keep_source_audio": int(keep_source_audio), "chunk": int(max_chunk_frames)}
+                   "seed": int(seed), "keep_source_audio": int(keep_source_audio), "chunk": int(max_chunk_frames),
+                   "style_ds": float(style_ds), "style_v11": float(style_v11), "ref_png": ""}
+            img = _resolve(image1, work)
+            if img:
+                im = Image.open(img).convert("RGB")
+                im.thumbnail((1024, 1024))
+                ctx["ref_png"] = os.path.join(work, "reference.png")
+                im.save(ctx["ref_png"])
             control, stream = guide, 0
         ov, start, frames, keep = render_plan(ctx["cursor"], ctx["total_frames"], ctx["chunk"], bool(ctx["prev"]))
         ctx.update(ov=ov, frames=frames, keep=keep)
@@ -336,16 +362,13 @@ class ControlRenderLoad:
         anchor, ready = np.zeros((1, h, w, 3), np.uint8), False
         if ov:
             anchor, ready = decode_frames(ctx["prev"], 0, ctx["cursor"] - ov, ov, w, h), True
-        elif not ctx["prev"]:
-            img = _resolve(image1, work)
-            if img:
-                im = Image.open(img).convert("RGB")
-                s = max(w / im.width, h / im.height)
-                im = im.resize((max(w, round(im.width * s)), max(h, round(im.height * s))), Image.LANCZOS)
-                x, y = (im.width - w) // 2, (im.height - h) // 2
-                anchor, ready = np.asarray(im.crop((x, y, x + w, y + h)))[None].copy(), True
-        return (_image_tensor(control_frames), _image_tensor(anchor), ready, frames, w, h, ctx["prompt"], ctx["strength"],
-                ctx["steps"], (ctx["seed"] + int(reroll)) % (2 ** 63), json.dumps(ctx))
+        has_ref = bool(ctx["ref_png"])
+        ref = np.asarray(Image.open(ctx["ref_png"]).convert("RGB"))[None].copy() if has_ref else np.zeros((1, h, w, 3), np.uint8)
+        style_on = ctx["style_ds"] > 0 or ctx["style_v11"] > 0
+        return (_image_tensor(control_frames), _image_tensor(anchor), ready, frames, w, h,
+                wrap_prompt(ctx["prompt"], has_ref, style_on), ctx["strength"], ctx["steps"],
+                (ctx["seed"] + int(reroll)) % (2 ** 63), json.dumps(ctx), _image_tensor(ref), has_ref,
+                ctx["style_ds"] if has_ref else 0.0, ctx["style_v11"] if has_ref else 0.0)
 
 
 class ControlRenderFinish:
@@ -405,7 +428,7 @@ class ControlRenderFinish:
             pcm = np.concatenate([old, new], axis=0)
 
         state = {k: c[k] for k in ("tag", "has_source_audio", "w", "h", "total_frames", "step", "prompt", "strength",
-                                   "steps", "seed", "keep_source_audio", "chunk")}
+                                   "steps", "seed", "keep_source_audio", "chunk", "style_ds", "style_v11")}
         state.update(cursor=cursor, done=done)
         sub, name, out_path = output_file(filename_prefix, c["step"])
         args = ["-i", video]
@@ -430,6 +453,14 @@ class ControlRenderFinish:
                     args += ["-i", c["control_audio"]]
                     carry += ["-map", f"{n}:a:0"]
                     n += 1
+        if not done:
+            ref_png = c["ref_png"]
+            if not ref_png:
+                ref_png = os.path.join(work, "reference.png")
+                Image.fromarray(body[len(body) // 3]).save(ref_png)
+            args += ["-i", ref_png]
+            carry += ["-map", f"{n}:v:0"]
+            n += 1
         args += ["-map", "0:v:0"] + (["-map", a_map] if a_map else [])
         # a source audio track can only be carried as audio stream 1, so a silent audio 0 is needed in front of it
         if not done and c["has_source_audio"] and a_map is None:
@@ -440,7 +471,7 @@ class ControlRenderFinish:
             if not done and c["has_source_audio"]:
                 args += ["-c:a:1", "copy", "-disposition:a:0", "default", "-disposition:a:1", "0"]
         if not done:
-            args += ["-disposition:v:0", "default", "-disposition:v:1", "0"]
+            args += ["-c:v:2", "png", "-disposition:v:0", "default", "-disposition:v:1", "0", "-disposition:v:2", "attached_pic"]
         args += ["-metadata", "comment=" + json.dumps(state, separators=(",", ":")), "-movflags", "+faststart", out_path]
         _ff(args, "final mux")
         left = 0 if done else render_steps_left(cursor, c["total_frames"], c["chunk"])

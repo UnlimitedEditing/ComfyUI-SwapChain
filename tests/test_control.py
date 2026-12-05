@@ -90,13 +90,14 @@ for src in ("source.mp4", "silent.mp4"):
     for keep_src in (0, 1):
         video, steps, ovs = parts, 0, []
         while True:
-            ctl, anchor, ready, frames, w, h, prompt, strength, nsteps, seed, ctx = run(
+            ctl, anchor, ready, frames, w, h, prompt, strength, nsteps, seed, ctx, ref, has_ref, ds, v11 = run(
                 "ControlRenderLoad", video=video, image1="", prompt="a look" if steps == 0 else "go", width=0, height=0,
                 max_chunk_frames=90, target_pixels=262144, max_seconds=600, strength=0.8, steps=12, seed=7,
                 keep_source_audio=keep_src, reroll=0)
             c = json.loads(ctx)
-            assert (frames - 5) % 17 == 0 and len(ctl) == frames and prompt == "a look" and seed == 7 and nsteps == 12
-            assert ready == (steps > 0) and len(anchor) == (5 if steps else 1)
+            assert (frames - 5) % 17 == 0 and len(ctl) == frames and "a look" in prompt and seed == 7 and nsteps == 12
+            assert ready == (steps > 0) and len(anchor) == (22 if steps else 1)
+            assert has_ref == (steps > 0) and (("<Picture 1>" in prompt) == has_ref) and (ds > 0) == has_ref
             tone = {"waveform": torch.sin(torch.arange(int(frames / 24 * 32000)) * 0.05).repeat(1, 2, 1), "sample_rate": 32000}
             res = run("ControlRenderFinish", images=ctl, ctx=ctx, filename_prefix="video/ControlRender",
                       color_match_frames=0, status_card=1, audio=tone)
@@ -104,7 +105,7 @@ for src in ("source.mp4", "silent.mp4"):
             st = control.read_tags(video)
             ovs.append(c["ov"])
             if not st["done"]:
-                assert streams(video) == (2, 2 if src == "source.mp4" else 1), streams(video)
+                assert streams(video) == (3, 2 if src == "source.mp4" else 1), streams(video)
             else:
                 break
         got = frames_of(video)
@@ -117,10 +118,15 @@ for src in ("source.mp4", "silent.mp4"):
         print(f"render {src} keep_source_audio={keep_src}: {steps} steps, overlaps {ovs}, worst frame diff {worst:.2f}, "
               f"audio {secs:.2f}s")
 
-# a styled first frame is delivered as the anchor on step 1
+# a given picture is the reference from step 1 on, and is what later steps get back
 ff("-f", "lavfi", "-i", "color=c=red:s=200x200", "-frames:v", "1", os.path.join(inp, "style.png"))
 r = run("ControlRenderLoad", video=parts, image1="style.png", prompt="x", width=0, height=0, max_chunk_frames=90,
-        target_pixels=262144, max_seconds=600, strength=1.0, steps=16, seed=1, keep_source_audio=0, reroll=2)
-assert r[2] is True and r[1].shape[0] == 1 and float(r[1][0, 5, 5, 0]) > 0.9 and r[9] == 3
-print("style first frame + reroll ok")
+        target_pixels=262144, max_seconds=600, strength=1.0, steps=6, seed=1, keep_source_audio=0, reroll=2)
+assert r[2] is False and r[12] is True and float(r[11][0, 5, 5, 0]) > 0.9 and r[9] == 3 and r[6].startswith("Styl3_transf3r")
+res = run("ControlRenderFinish", images=r[0], ctx=r[10], filename_prefix="video/Ref", color_match_frames=0, status_card=0,
+          audio={"waveform": torch.zeros(1, 2, 120000), "sample_rate": 32000})
+r2 = run("ControlRenderLoad", video=path_of(res), image1="", prompt="go", width=0, height=0, max_chunk_frames=90,
+         target_pixels=262144, max_seconds=600, strength=1.0, steps=6, seed=0, keep_source_audio=0, reroll=0)
+assert r2[12] is True and float(r2[11][0, 5, 5, 0]) > 0.9 and r2[2] is True
+print("fixed reference carried + reroll ok")
 print("ALL OK")
