@@ -269,7 +269,9 @@ def render_plan(cursor, total, chunk, has_prev):
     start = cursor - ov
     cap = core.snap_down(chunk)
     remaining = total - start
-    frames = cap if remaining > cap else core.snap_up(remaining)
+    # A chunk with an anchor always renders at full length: a short remainder (e.g. 39 frames) is far below the trained
+    # length, ignores the tail guide and redraws the scene from the reference. The extra frames are trimmed by `keep`.
+    frames = cap if ov or remaining > cap else core.snap_up(remaining)
     keep = min(frames - ov, total - cursor)
     return ov, start, frames, keep
 
