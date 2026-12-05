@@ -1,0 +1,126 @@
+"""Local end-to-end test of both control chains with real ffmpeg. The render 'model' returns the control frames unchanged,
+so any misalignment between the chunks shows up as a pixel difference."""
+import asyncio
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+
+import numpy as np
+import torch
+
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+out = tempfile.mkdtemp(prefix="ctl_out_")
+inp = tempfile.mkdtemp(prefix="ctl_in_")
+fp = types.ModuleType("folder_paths")
+fp.get_output_directory = lambda: out
+fp.get_input_directory = lambda: inp
+sys.modules["folder_paths"] = fp
+spec = importlib.util.spec_from_file_location("swapchain", os.path.join(root, "__init__.py"), submodule_search_locations=[root])
+m = importlib.util.module_from_spec(spec)
+sys.modules["swapchain"] = m
+spec.loader.exec_module(m)
+from swapchain import control, core  # noqa: E402
+
+N = m.NODE_CLASS_MAPPINGS
+
+
+def ff(*a):
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *a], check=True)
+
+
+def run(name, **kw):
+    return asyncio.run(N[name]().run(**kw))
+
+
+def path_of(result, i=0):
+    item = result["ui"]["images"][i]
+    return os.path.join(out, item["subfolder"], item["filename"])
+
+
+def streams(path):
+    s = core.probe(path)["streams"]
+    return sum(x["codec_type"] == "video" for x in s), sum(x["codec_type"] == "audio" for x in s)
+
+
+def frames_of(path):
+    s = core.main_video(core.probe(path))[0]
+    n = control.count_frames(path)
+    return control.decode_frames(path, 0, 0, n, int(s["width"]), int(s["height"]))
+
+
+def diff(a, b):
+    return float(np.abs(a.astype(np.int16) - b.astype(np.int16)).mean())
+
+
+for name, audio in (("source.mp4", True), ("silent.mp4", False)):
+    extra = ["-f", "lavfi", "-i", "sine=f=300:d=10", "-c:a", "aac"] if audio else []
+    ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=10", *extra, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+       os.path.join(inp, name))
+
+
+def make_map(src, chunk, mode):
+    video, steps = src, 0
+    while True:
+        frames, ctx, w, h = run("ControlMapLoad", video=video, width=0, height=0, max_chunk_frames=chunk,
+                                target_pixels=262144, max_seconds=600, mode=mode, canny_low=100, canny_high=200)
+        (maps,) = run("ControlMapFilter", images=frames, ctx=ctx)
+        res = run("ControlMapFinish", images=maps, ctx=ctx, filename_prefix="video/ControlMap", status_card=1)
+        video, steps = path_of(res), steps + 1
+        st = control.read_tags(video)
+        if st["done"]:
+            return video, steps, res
+
+
+for src in ("source.mp4", "silent.mp4"):
+    whole, n1, _ = make_map(src, 2400, 0)
+    parts, n3, res = make_map(src, 100, 0)
+    a, b = frames_of(whole), frames_of(parts)
+    assert (n1, n3) == (1, 3), (n1, n3)
+    assert len(a) == len(b) == 240, (len(a), len(b))
+    assert diff(a, b) < 1.0, diff(a, b)
+    assert streams(parts) == (1, 1 if src == "source.mp4" else 0), streams(parts)
+    assert len(res["ui"]["images"]) == 2
+    print(f"map {src}: 1 step vs 3 steps, 240 frames, mean diff {diff(a, b):.3f}")
+
+    # render chain over the finished map; the fake model echoes the control frames and makes a tone
+    for keep_src in (0, 1):
+        video, steps, ovs = parts, 0, []
+        while True:
+            ctl, anchor, ready, frames, w, h, prompt, strength, nsteps, seed, ctx = run(
+                "ControlRenderLoad", video=video, image1="", prompt="a look" if steps == 0 else "", width=0, height=0,
+                max_chunk_frames=90, target_pixels=262144, max_seconds=600, strength=0.8, steps=12, seed=7,
+                keep_source_audio=keep_src, reroll=0)
+            c = json.loads(ctx)
+            assert (frames - 5) % 17 == 0 and len(ctl) == frames and prompt == "a look" and seed == 7 and nsteps == 12
+            assert ready == (steps > 0) and len(anchor) == (5 if steps else 1)
+            tone = {"waveform": torch.sin(torch.arange(int(frames / 24 * 32000)) * 0.05).repeat(1, 2, 1), "sample_rate": 32000}
+            res = run("ControlRenderFinish", images=ctl, ctx=ctx, filename_prefix="video/ControlRender",
+                      color_match_frames=0, status_card=1, audio=tone)
+            video, steps = path_of(res), steps + 1
+            st = control.read_tags(video)
+            ovs.append(c["ov"])
+            if not st["done"]:
+                assert streams(video) == (2, 2 if src == "source.mp4" else 1), streams(video)
+            else:
+                break
+        got = frames_of(video)
+        assert len(got) == 240, len(got)
+        assert streams(video) == (1, 1), streams(video)
+        worst = max(diff(got[i], b[i]) for i in range(240))
+        assert worst < 6.0, worst
+        secs = len(control.pcm_read(video)) / control.SR
+        assert abs(secs - 10.0) < 0.1, secs
+        print(f"render {src} keep_source_audio={keep_src}: {steps} steps, overlaps {ovs}, worst frame diff {worst:.2f}, "
+              f"audio {secs:.2f}s")
+
+# a styled first frame is delivered as the anchor on step 1
+ff("-f", "lavfi", "-i", "color=c=red:s=200x200", "-frames:v", "1", os.path.join(inp, "style.png"))
+r = run("ControlRenderLoad", video=parts, image1="style.png", prompt="x", width=0, height=0, max_chunk_frames=90,
+        target_pixels=262144, max_seconds=600, strength=1.0, steps=16, seed=1, keep_source_audio=0, reroll=2)
+assert r[2] is True and r[1].shape[0] == 1 and float(r[1][0, 5, 5, 0]) > 0.9 and r[9] == 3
+print("style first frame + reroll ok")
+print("ALL OK")
