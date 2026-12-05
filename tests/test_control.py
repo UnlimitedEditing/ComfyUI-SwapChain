@@ -91,7 +91,7 @@ for src in ("source.mp4", "silent.mp4"):
         video, steps, ovs = parts, 0, []
         while True:
             ctl, anchor, ready, frames, w, h, prompt, strength, nsteps, seed, ctx = run(
-                "ControlRenderLoad", video=video, image1="", prompt="a look" if steps == 0 else "", width=0, height=0,
+                "ControlRenderLoad", video=video, image1="", prompt="a look" if steps == 0 else "go", width=0, height=0,
                 max_chunk_frames=90, target_pixels=262144, max_seconds=600, strength=0.8, steps=12, seed=7,
                 keep_source_audio=keep_src, reroll=0)
             c = json.loads(ctx)

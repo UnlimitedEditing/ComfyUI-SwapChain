@@ -29,6 +29,7 @@ MAP_TAG = "ctlmap/1"
 RENDER_TAG = "ctlrender/1"
 TAIL = core.TAIL_FRAMES
 MODES = ("canny", "gray")
+NEW_PROMPT_WORDS = 4      # a later step's prompt shorter than this keeps the stored one
 
 
 def _ff(args, what, data=None):
@@ -270,7 +271,7 @@ def render_steps_left(cursor, total, chunk):
 class ControlRenderLoad:
     """Step 1: video = the control video (a finished map, or any depth / pose / sketch video), prompt = the look,
     image1 (optional) = a styled picture used as the first frame. Later steps: video = the previous step's result.
-    A non-empty prompt on a later step replaces the stored one; reroll shifts the stored seed."""
+    A prompt of 4+ words on a later step replaces the stored one; reroll shifts the stored seed."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -310,7 +311,8 @@ class ControlRenderLoad:
             if st.get("done"):
                 raise RuntimeError("this render is already complete: nothing left to render")
             ctx = dict(st, prev=src, step=st["step"] + 1, work=work)
-            ctx["prompt"] = prompt.strip() or st["prompt"]
+            # Graydient needs some prompt text on every submit, so a filler word ("go", "next") must not replace the look
+            ctx["prompt"] = prompt.strip() if len(prompt.split()) >= NEW_PROMPT_WORDS else st["prompt"]
             control, stream = src, 1
         else:
             if not prompt.strip():
